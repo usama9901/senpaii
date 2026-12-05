@@ -18,7 +18,7 @@
   --color-panel-solid: 13 13 13; /* #0d0d0d */
   --color-muted: 163 163 163; /* neutral-400, same as today */
   --color-muted-2: 115 115 115; /* neutral-500, same as today */
-  --surface-fill: rgba(255, 255, 255, 0.05); /* glass/surface card fill — unchanged from today */
+  --surface-fill: rgba(255, 255, 255, 0); /* glass/surface card fill — unchanged from today */
   --surface-border: rgba(255, 255, 255, 0.10); /* glass/surface card border — unchanged from today */
   --color-correct: 74 222 128; /* green-400, same as today */
   --color-wrong: 248 113 113; /* red-400, same as today */

@@ -86,6 +86,25 @@ interface RoomState {
 
 const ROOM_KEY = "playGameRoom";
 
+// Streak history is kept separately from ROOM_KEY, scoped by participantId
+// (not by game), so it survives a refresh at any point in the game and is
+// cleared only where ROOM_KEY itself already gets cleared below.
+const streakStorageKey = (participantId: string) => `playGameStreak:${participantId}`;
+
+function loadStreakHistory(participantId: string | undefined): { questionId: string; isCorrect: boolean }[] {
+  if (!participantId) return [];
+  try {
+    const raw = sessionStorage.getItem(streakStorageKey(participantId));
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch (err) {
+    // ignore
+  }
+  return [];
+}
+
 // Same pattern as the QOD student pages: navigate() state only survives while this
 // tab stays on the page, so a refresh falls back to whatever was last saved here. A
 // fully closed tab (sessionStorage gone too) still works via the server's deviceId
@@ -119,6 +138,14 @@ export default function PlayGame() {
   const [question, setQuestion] = useState<Question | null>(null);
   const [intro, setIntro] = useState<Intro | null>(null);
   const [timeLeft, setTimeLeft] = useState(0);
+  // Snapshot of timeLeft at the moment THIS student submitted — the running
+  // timer above keeps counting down independently afterward (see the effect
+  // below, which now continues through "answered" too, matching the host's
+  // own timer), while this frozen value never changes once set. Reset to
+  // null on every new question. Note: a cold reconnect mid-"answered" has no
+  // way to recover the original submit-time value (the server only knows the
+  // CURRENT remaining time at that point), so it's left null in that case.
+  const [frozenTimeLeft, setFrozenTimeLeft] = useState<number | null>(null);
   const [lastResult, setLastResult] = useState<{ isCorrect: boolean; pointsAwarded: number; selectedOptionId?: string } | null>(null);
   // Decoupled from `question` on purpose: a cold reconnect landing directly on an
   // already-ended question's leaderboard never receives "question:new" this
@@ -126,6 +153,18 @@ export default function PlayGame() {
   // color from, kept in sync by every source that carries option data.
   const [recapOptions, setRecapOptions] = useState<{ id: string; text: string; colorIndex?: number }[] | null>(null);
   const [myEntry, setMyEntry] = useState<MyEntry | null>(null);
+  // Streak history, keyed by questionId — recomputed as a derived value below
+  // rather than a simple incrementing counter, so an "answer:corrected" that
+  // flips a past question's correctness (HostLobby's "Mark correct instead")
+  // correctly updates the streak too, instead of only ever counting right.
+  // Restored from sessionStorage on mount — keyed by participantId, so a
+  // refresh mid-game (or right after the game ends, before the host reveals
+  // results) recovers the exact same history, and both the trailing
+  // "current streak" and the game's "best streak" recompute correctly from
+  // it instead of resetting to 0.
+  const [answerHistory, setAnswerHistory] = useState<{ questionId: string; isCorrect: boolean }[]>(() =>
+    loadStreakHistory(state?.participantId)
+  );
   const [revealed, setRevealed] = useState(false);
   const [allowNameEditAtEnd, setAllowNameEditAtEnd] = useState(false);
 
@@ -180,6 +219,14 @@ export default function PlayGame() {
   const [reactionCooldown, setReactionCooldown] = useState(false);
   const [activeEmojiCategory, setActiveEmojiCategory] = useState(EMOJI_CATEGORY_KEYS[0]);
   const [allowReactions, setAllowReactions] = useState(true);
+  // Reactions sent by ANY student, shown as transient toasts on this
+  // student's own screen too — same ephemeral pattern as HostLobby's toasts.
+  const [liveReactions, setLiveReactions] = useState<{ id: string; displayName: string; emoji: string; x: number }[]>([]);
+  // Click-outside-to-close for the reaction panel — the panel itself now stays
+  // open after picking an emoji (so a student can send several in a row), so
+  // this is the only remaining way to dismiss it besides the icon toggle.
+  const reactionPanelRef = useRef<HTMLDivElement>(null);
+  const reactionButtonRef = useRef<HTMLButtonElement>(null);
 
   // Lets the student fix their name before the host starts the game.
   const [displayName, setDisplayName] = useState(state?.displayName || "");
@@ -211,11 +258,12 @@ export default function PlayGame() {
     if (phase === "removed") {
       try {
         sessionStorage.removeItem(ROOM_KEY);
+        if (state) sessionStorage.removeItem(streakStorageKey(state.participantId));
       } catch (err) {
         // ignore
       }
     }
-  }, [phase]);
+  }, [phase, state]);
 
   useEffect(() => {
     if (!state) return;
@@ -246,6 +294,7 @@ export default function PlayGame() {
         setQuestion(q);
         setRecapOptions(q.options);
         setTimeLeft(q.timeLimit);
+        setFrozenTimeLeft(null); // fresh question (or a reconnect) — no submit-time snapshot yet
         setAnswerProgress(null); // fresh question — clear any stale count from before
         if (q.alreadyAnswered && q.result) {
           // Reconnect only: already submitted before refreshing — go straight to
@@ -326,6 +375,25 @@ export default function PlayGame() {
       if (typeof s.allowReactions === "boolean") setAllowReactions(s.allowReactions);
     });
 
+    // Any student's reaction — shown on THIS student's own screen too, not
+    // just the host's. Only ever fires while reactions are actually allowed
+    // to be sent (waiting screen or an idle leaderboard — see
+    // socket/index.ts's own phase check), so no extra phase guard is needed
+    // here.
+    socket.on("reaction:new", (r: { id: string; displayName: string; emoji: string }) => {
+      // Pushed much closer to the true LEFT (6-14%) / RIGHT (86-94%) edge —
+      // safe to do now that the render below centers each reaction ON its x%
+      // point for the whole animation (see the updated keyframes), rather
+      // than anchoring by its left edge, which is what previously made
+      // pushing further out risk clipping off-screen.
+      const x = Math.random() < 0.5 ? Math.random() * 8 + 6 : Math.random() * 8 + 86;
+      const withPos = { ...r, x };
+      setLiveReactions((prev) => [...prev, withPos]);
+      setTimeout(() => {
+        setLiveReactions((prev) => prev.filter((x) => x.id !== r.id));
+      }, 5000);
+    });
+
     // The host removed this student from the game.
     socket.on("participant-removed", ({ participantId }: { participantId: string }) => {
       if (participantId === state.participantId) setPhase("removed");
@@ -353,6 +421,7 @@ export default function PlayGame() {
       // socket.off("game:ended");
       socket.off("game:reveal");
       socket.off("settings:update");
+      socket.off("reaction:new");
       socket.off("participant-removed");
       socket.off("feedback:open");
       socket.off("error-message");
@@ -360,11 +429,68 @@ export default function PlayGame() {
     };
   }, [state]);
 
+  // Keeps counting down through BOTH "question" and "answered" — mirrors the
+  // host's own timer, which never stops just because one student submitted.
+  // Only stops once it reaches 0, or the phase moves past both of these.
   useEffect(() => {
-    if (phase !== "question" || timeLeft <= 0) return;
+    if ((phase !== "question" && phase !== "answered") || timeLeft <= 0) return;
     const interval = setInterval(() => setTimeLeft((t) => Math.max(0, t - 1)), 1000);
     return () => clearInterval(interval);
   }, [phase, timeLeft]);
+
+  // Records (or updates) this question's result in the streak history once
+  // its outcome is known — on reaching "leaderboard" normally, and again if
+  // a later correction changes lastResult for the same question while still
+  // on that same leaderboard screen.
+  useEffect(() => {
+    if (phase !== "leaderboard") return;
+    const qid = question?.questionId;
+    if (!qid) return;
+    const isCorrect = !!lastResult?.isCorrect;
+    setAnswerHistory((prev) => {
+      const idx = prev.findIndex((h) => h.questionId === qid);
+      if (idx === -1) return [...prev, { questionId: qid, isCorrect }];
+      if (prev[idx].isCorrect === isCorrect) return prev;
+      const next = [...prev];
+      next[idx] = { questionId: qid, isCorrect };
+      return next;
+    });
+  }, [phase, lastResult, question]);
+
+  // Persists on every change — mid-game and right after "ended" alike — so a
+  // refresh at any point restores the same history rather than losing it.
+  useEffect(() => {
+    if (!state) return;
+    try {
+      sessionStorage.setItem(streakStorageKey(state.participantId), JSON.stringify(answerHistory));
+    } catch (err) {
+      // ignore
+    }
+  }, [answerHistory, state]);
+
+  // Current streak: trailing consecutive correct answers, most recent first.
+  // Best streak: the longest such run anywhere in this game so far.
+  const currentStreak = (() => {
+    let s = 0;
+    for (let i = answerHistory.length - 1; i >= 0; i--) {
+      if (answerHistory[i].isCorrect) s++;
+      else break;
+    }
+    return s;
+  })();
+  const bestStreak = (() => {
+    let best = 0;
+    let cur = 0;
+    for (const h of answerHistory) {
+      if (h.isCorrect) {
+        cur++;
+        best = Math.max(best, cur);
+      } else {
+        cur = 0;
+      }
+    }
+    return best;
+  })();
 
   // A fresh, freshly-shuffled set of waiting-screen games every time the
   // student lands on "waiting" (joined, game not started yet) or back on
@@ -397,6 +523,24 @@ export default function PlayGame() {
     setActiveGameIndex((i) => (i + delta + waitingGameOrder.length) % waitingGameOrder.length);
   };
 
+  useEffect(() => {
+    if (!showReactions) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (reactionPanelRef.current?.contains(target) || reactionButtonRef.current?.contains(target)) return;
+      setShowReactions(false);
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, [showReactions]);
+
+  // Reactions are only sendable on "waiting" and "leaderboard" — closes the
+  // panel automatically the moment the phase moves on to intro/question/
+  // answered, rather than leaving it silently open behind a now-hidden button.
+  useEffect(() => {
+    if (phase !== "waiting" && phase !== "leaderboard") setShowReactions(false);
+  }, [phase]);
+
   const handleZoomButtonClick = () => {
     setZoomScale((prev) => (prev >= ZOOM_TOGGLE_THRESHOLD ? DESKTOP_DEFAULT_ZOOM : ZOOM_IN_TARGET));
   };
@@ -418,12 +562,14 @@ export default function PlayGame() {
     // anywhere, unrelated to scoring. The short cooldown is a client-side-
     // only guard against accidental repeat taps. (Moved below the `if
     // (!state)` guard above so `state` is correctly narrowed to non-null here.)
+    // Panel now stays open after sending — a student can pick several emojis
+    // in a row without reopening it. Closed only via the icon toggle or a
+    // click outside the panel (see the click-outside effect above).
     const handleSendReaction = (emoji: string) => {
       if (reactionCooldown) return;
       socket.emit("student:reaction", { gamePin: state.gamePin, displayName, emoji });
-      setShowReactions(false);
       setReactionCooldown(true);
-      setTimeout(() => setReactionCooldown(false), 1500);
+      setTimeout(() => setReactionCooldown(false), 1000);
     };
 
     const handleSaveName = async () => {
@@ -453,6 +599,7 @@ export default function PlayGame() {
       questionId: question.questionId,
       selectedOptionId: optionId,
     });
+    setFrozenTimeLeft(timeLeft); // snapshot only — the running timer above keeps going on its own
     setPhase("answered");
   };
 
@@ -546,12 +693,88 @@ export default function PlayGame() {
     </div>
   );
 
+  // Shared between the "waiting" and "leaderboard" phases — sending a
+  // reaction is now allowed on both (never during intro/question/answered,
+  // see socket/index.ts's own phase check), so this is defined once here
+  // and reused rather than duplicated per phase.
+  const reactionWidget = (
+    <>
+      <button
+        ref={reactionButtonRef}
+        onClick={() => setShowReactions((v) => !v)}
+        title="Send a reaction"
+        aria-label="Send a reaction"
+        className="fixed bottom-6 right-6 z-30 w-12 h-12 flex items-center justify-center rounded-full bg-brand-accent hover:bg-brand-accent-hover text-xl shadow-lg"
+      >
+        😊
+      </button>
+      {showReactions && (
+        <div
+          ref={reactionPanelRef}
+          className="fixed bottom-20 right-6 z-30 w-80 chrome-surface border border-brand-text/10 rounded-2xl shadow-2xl shadow-black/50 p-3"
+        >
+          <div className="flex gap-1 mb-2">
+            {EMOJI_CATEGORY_KEYS.map((cat) => (
+              <button
+                key={cat}
+                onClick={() => setActiveEmojiCategory(cat)}
+                className={`flex-1 text-xs font-semibold py-1.5 rounded-lg transition ${
+                  activeEmojiCategory === cat
+                    ? "bg-brand-accent text-black"
+                    : "bg-brand-text/10 text-brand-text/70 hover:bg-brand-text/20"
+                }`}
+              >
+                {cat}
+              </button>
+            ))}
+          </div>
+          <div className="grid grid-cols-5 gap-1.5 max-h-48 overflow-y-auto">
+            {EMOJI_CATEGORIES[activeEmojiCategory].map((emoji) => (
+              <button
+                key={emoji}
+                onClick={() => handleSendReaction(emoji)}
+                disabled={reactionCooldown}
+                className="w-12 h-12 flex items-center justify-center text-2xl rounded-lg hover:bg-brand-text/10 disabled:opacity-40"
+              >
+                {emoji}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </>
+  );
+
   return (
     <div className="relative min-h-screen bg-brand-bg text-brand-text p-6 flex flex-col items-center justify-center">
       <SessionBrand />
       <Suspense fallback={null}>
         <ThemeToggleButton position="top-right" />
       </Suspense>
+
+      {/* Same floating-upward animation as HostLobby.tsx's own version —
+          independent random horizontal slot per reaction so several at once
+          spread out instead of stacking. */}
+      <style>{`
+        @keyframes reactionFloatUp {
+          0% { transform: translateX(-50%) translateY(0) scale(1); opacity: 1; }
+          100% { transform: translateX(-50%) translateY(-70vh) scale(1.15); opacity: 0; }
+        }
+      `}</style>
+      <div className="fixed inset-0 z-30 pointer-events-none overflow-hidden">
+        {liveReactions.map((r) => (
+          <div
+            key={r.id}
+            style={{ left: `${r.x}%`, animation: "reactionFloatUp 5s ease-out forwards" }}
+            className="absolute bottom-6 flex flex-col items-center"
+          >
+            <span className="text-3xl">{r.emoji}</span>
+            <span className="chrome-panel border border-brand-text/10 text-xs font-semibold px-2 py-0.5 rounded-full mt-1 truncate max-w-[8rem]">
+              {r.displayName}
+            </span>
+          </div>
+        ))}
+      </div>
 
       {phase === "loading" && <p className="text-brand-text/60">Loading...</p>}
 
@@ -608,52 +831,7 @@ export default function PlayGame() {
         <div className="w-full max-w-md mt-4">
           {waitingGamesCarousel}
         </div>
-        {/* Emoji reactions — joining (WAITING) screen only, and only while
-            the host's "Enable emoji reactions" setting is on. Hidden
-            entirely (not disabled/blurred) when the host turns it off. */}
-        {allowReactions && (
-          <>
-            <button
-              onClick={() => setShowReactions((v) => !v)}
-              title="Send a reaction"
-              aria-label="Send a reaction"
-              className="fixed bottom-6 right-6 z-30 w-12 h-12 flex items-center justify-center rounded-full bg-brand-accent hover:bg-brand-accent-hover text-xl shadow-lg"
-            >
-              😊
-            </button>
-            {showReactions && (
-              <div className="fixed bottom-20 right-6 z-30 w-72 chrome-surface border border-brand-text/10 rounded-2xl shadow-2xl shadow-black/50 p-3">
-                <div className="flex gap-1 mb-2">
-                  {EMOJI_CATEGORY_KEYS.map((cat) => (
-                    <button
-                      key={cat}
-                      onClick={() => setActiveEmojiCategory(cat)}
-                      className={`flex-1 text-xs font-semibold py-1.5 rounded-lg transition ${
-                        activeEmojiCategory === cat
-                          ? "bg-brand-accent text-black"
-                          : "bg-brand-text/10 text-brand-text/70 hover:bg-brand-text/20"
-                      }`}
-                    >
-                      {cat}
-                    </button>
-                  ))}
-                </div>
-                <div className="grid grid-cols-6 gap-1 max-h-40 overflow-y-auto">
-                  {EMOJI_CATEGORIES[activeEmojiCategory].map((emoji) => (
-                    <button
-                      key={emoji}
-                      onClick={() => handleSendReaction(emoji)}
-                      disabled={reactionCooldown}
-                      className="w-10 h-10 flex items-center justify-center text-xl rounded-lg hover:bg-brand-text/10 disabled:opacity-40"
-                    >
-                      {emoji}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-          </>
-        )}
+        {allowReactions && reactionWidget}
         </>
       )}
 
@@ -662,13 +840,24 @@ export default function PlayGame() {
           <p className="text-brand-text/70 text-lg mb-2">
             Question {intro.questionNumber} of {intro.totalQuestions}
           </p>
-          <p className="text-4xl font-extrabold text-brand-accent mb-4">Get ready!</p>
           {intro.showAnswers ? (
-            <div className="flex justify-center">
-              <RichText html={intro.text} className="text-xl font-bold" />
-            </div>
+            <>
+              <p className="text-base font-bold tracking-wider text-brand-accent mb-3">
+                Get ready!
+              </p>
+              <div className="flex justify-center">
+                <RichText html={intro.text} className="text-2xl font-extrabold" />
+              </div>
+            </>
           ) : (
-            <p className="text-brand-text/60">Look at the main screen</p>
+            <>
+              <p className="text-4xl font-extrabold text-brand-accent mb-3">
+                Eyes up!
+              </p>
+              <p className="text-brand-text/60 text-lg">
+                Look at the main screen for the question
+              </p>
+            </>
           )}
           <div className="w-full h-1.5 bg-brand-text/10 rounded-full mt-8 overflow-hidden">
             <div
@@ -685,9 +874,16 @@ export default function PlayGame() {
             style={{ "--qz": zoomScale } as CSSProperties}
             className="w-full max-w-md md:[transform:scale(var(--qz))] md:origin-top"
           >
+            {/* Student's own name — question phase only, not "answered" */}
+            {phase === "question" && (
+              <p className="text-center text-brand-text/60 text-sm font-medium mb-1 truncate">{displayName}</p>
+            )}
             <div className="flex justify-between mb-6">
               <span>
                 Q{question.questionNumber}/{question.totalQuestions}
+                {frozenTimeLeft !== null && (
+                  <span className="ml-2 text-brand-text/40 text-xs font-normal">(answered at {frozenTimeLeft}s)</span>
+                )}
               </span>
               <span className="font-extrabold text-brand-accent">{timeLeft}s</span>
             </div>
@@ -760,6 +956,7 @@ export default function PlayGame() {
       )}
 
       {phase === "leaderboard" && myEntry && (
+        <>
         <div className="text-center">
           <p className="text-lg text-brand-text/80 mb-3">{displayName}</p>
 
@@ -789,6 +986,12 @@ export default function PlayGame() {
           <p className="text-brand-text/60 text-sm">Total Score</p>
           <p className="text-4xl font-extrabold text-brand-accent">{myEntry.score}</p>
 
+          {/* Shown once genuinely "on a streak" (2+), same threshold as the
+              host's own Top 5 badge — avoids clutter at 0/1. */}
+          {currentStreak >= 2 && (
+            <p className="mt-3 text-orange-400 font-bold">🔥 {currentStreak} in a row!</p>
+          )}
+
           {/* The final question's rank stays reserved for the host's Continue-triggered
               reveal on the Game Over screen — every other question shows it here. */}
           {!isLastQuestionLeaderboard && (
@@ -801,6 +1004,8 @@ export default function PlayGame() {
             </div>
           )}
         </div>
+        {allowReactions && reactionWidget}
+        </>
       )}
 
       {phase === "removed" && (
@@ -816,14 +1021,29 @@ export default function PlayGame() {
       {phase === "ended" && (
         <div className="text-center w-full max-w-xs">
           <h2 className="text-3xl font-extrabold text-brand-accent mb-6">Game Over!</h2>
-
           {!revealed ? (
             <>
-            <p className="text-brand-text/60">Waiting for the host...</p>
+            <div className="flex flex-col items-center justify-center gap-4 text-center">
+              <div className="relative h-9 w-9">
+                <div className="absolute inset-0 rounded-full border-2 border-brand-text/15 border-t-brand-text animate-spin" />
+                <div className="absolute inset-1.5 rounded-full border-2 border-brand-text/15 border-b-brand-text/60 animate-spin [animation-direction:reverse] [animation-duration:1.5s]" />
+              </div>
+
+              <div className="space-y-1">
+                <p className="text-brand-text/80 font-medium text-base">
+                  Check the host screen for the podium!
+                </p>
+                <p className="text-brand-text/60 text-base">
+                  Your results are coming up next...
+                </p>
+              </div>
+            </div>
+
             <Link to="/" 
                 onClick={() => {
                   try {
                     sessionStorage.removeItem(ROOM_KEY);
+                    if (state) sessionStorage.removeItem(streakStorageKey(state.participantId));
                   } catch (err) {
                     // ignore
                   }
@@ -891,6 +1111,9 @@ export default function PlayGame() {
                   {myEntry.aheadName && (
                     <p className="text-white/50 text-sm mt-1">Just ahead of you: {myEntry.aheadName}</p>
                   )}
+                  {bestStreak >= 2 && (
+                    <p className="text-orange-400 font-bold mt-2">🔥 Best streak: {bestStreak}</p>
+                  )}
                 </>
               ) : (
                 <p className="text-xl">Thanks for playing, {displayName}!</p>
@@ -912,6 +1135,7 @@ export default function PlayGame() {
                 onClick={() => {
                   try {
                     sessionStorage.removeItem(ROOM_KEY);
+                    if (state) sessionStorage.removeItem(streakStorageKey(state.participantId));
                   } catch (err) {
                     // ignore
                   }

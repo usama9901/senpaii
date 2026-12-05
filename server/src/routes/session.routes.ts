@@ -15,6 +15,8 @@ import {
   getSessionReport,
   removeParticipant,
   renameReportParticipant,
+  renameParticipantByHost,
+  getParticipantAnswerStatus,
 } from "../controllers/session.controller";
 
 const router = Router();
@@ -30,8 +32,10 @@ router.get("/quizzes/:quizId", protect, getQuizSessions);
 router.post("/:sessionId/feedback", protect, startGameFeedback); // feedback for a finished game
 router.delete("/:sessionId", protect, deleteSession);
 router.get("/:sessionId/participants", protect, getSessionParticipants); // host only
+router.get("/:sessionId/participants/answer-status", protect, getParticipantAnswerStatus); // host only — Participant Activity panel
 router.delete("/:sessionId/participants/:participantId", protect, removeParticipant); // host only
 router.put("/:sessionId/participants/:participantId/name", protect, renameReportParticipant); // host only — report correction
+router.put("/:sessionId/participants/:participantId/host-rename", protect, renameParticipantByHost); // host only — live rename from the Activity panel
 router.get("/:sessionId/report", protect, getSessionReport); // host only
 
 export default router;

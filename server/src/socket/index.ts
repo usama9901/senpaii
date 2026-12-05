@@ -409,18 +409,72 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
         if (typeof gamePin !== "string" || typeof emoji !== "string" || !ALLOWED_REACTION_EMOJIS.has(emoji)) return;
 
         const session = await prisma.quizSession.findFirst({ where: { gamePin }, select: { id: true, status: true } });
-        if (!session || session.status !== "WAITING") return;
+        if (!session) return;
+
+        // Allowed on the joining (WAITING) screen, and again once a question
+        // has ended and the leaderboard is idly showing (status ACTIVE, but
+        // no question or intro currently running) — never while a question
+        // or its intro is actually on screen, so reactions can't distract a
+        // student who's still answering.
+        const isLeaderboardIdle =
+          session.status === "ACTIVE" && !getActiveQuestion(session.id) && !hasIntroTimer(session.id);
+        if (session.status !== "WAITING" && !isLeaderboardIdle) return;
         if (!getSessionSettings(session.id).allowReactions) return;
 
         const safeName = typeof displayName === "string" && displayName.trim() ? displayName.trim().slice(0, 40) : "A student";
 
-        io.to(hostRoom(gamePin)).emit("reaction:new", {
+        const payload = {
           id: crypto.randomBytes(6).toString("hex"),
           displayName: safeName,
           emoji,
-        });
+        };
+        // Host always sees every reaction. Students now see them too — gamePin
+        // is the same room every student already joins; this only ever fires
+        // during the waiting/leaderboard screens anyway, since that's the
+        // only time sending is even possible.
+        io.to(hostRoom(gamePin)).to(gamePin).emit("reaction:new", payload);
       } catch (err) {
         console.error("[student:reaction] failed:", err);
+      }
+    });
+
+    // Host ends the session EARLY — e.g. running out of class time before
+    // reaching the last question. Unlike deleteSession (DELETE /:sessionId),
+    // which PERMANENTLY DELETES any non-ENDED session, this always finalizes
+    // as ENDED and keeps every submitted answer and the resulting report
+    // fully intact — same snapshot logic advanceToNextQuestion's own
+    // "no more questions" branch already uses when a game ends naturally.
+    // Only valid once a question has actually been asked (status ACTIVE);
+    // the existing WAITING-only "End Session" button covers the
+    // nothing-played-yet case via its own, unrelated delete flow.
+    socket.on("host:end-session-now", async ({ sessionId }) => {
+      try {
+        const session = await prisma.quizSession.findUnique({
+          where: { id: sessionId },
+          include: { quiz: { select: { hostId: true, title: true, topic: true } } },
+        });
+        if (!session || session.deletedAt) throw new Error("Session not found");
+        if (session.status === "ENDED") return; // already ended — nothing to do
+        if (session.status !== "ACTIVE") throw new Error("The game hasn't started yet");
+
+        clearActiveQuestion(sessionId); // stops any running question timer, intro, or pending autoplay
+
+        await prisma.quizSession.update({
+          where: { id: sessionId },
+          data: {
+            status: "ENDED",
+            endedAt: new Date(),
+            hostId: session.quiz?.hostId ?? session.hostId,
+            quizTitleSnapshot: session.quiz?.title ?? session.quizTitleSnapshot,
+            quizTopicSnapshot: session.quiz?.topic ?? session.quizTopicSnapshot,
+          },
+        });
+        pinCache.delete(sessionId);
+
+        io.to(session.gamePin).emit("game:ended");
+      } catch (err: any) {
+        console.error("[end-session-now] failed:", err);
+        socket.emit("error-message", err.message || "Could not end the session");
       }
     });
 
@@ -455,7 +509,46 @@ async function getGamePin(sessionId: string): Promise<string> {
 async function broadcastLeaderboard(sessionId: string, gamePin: string) {
   const ranked = await getRankedParticipants(sessionId);
 
-  io.to(hostRoom(gamePin)).emit("leaderboard:update", ranked.slice(0, 5));
+  // Each participant's current correct-answer streak — computed fresh here
+  // rather than tracked as separate live state, by walking this session's
+  // actual question order backward from the most recent one until the first
+  // non-correct (or unanswered) question. Lets the host's Top 5 show a
+  // streak without the host screen needing any dedicated per-student state.
+  const [sessionQuestions, answers] = await Promise.all([
+    prisma.sessionQuestion.findMany({
+      where: { sessionId },
+      orderBy: { order: "asc" },
+      select: { questionId: true },
+    }),
+    prisma.answer.findMany({
+      where: { participant: { sessionId } },
+      select: { participantId: true, questionId: true, isCorrect: true },
+    }),
+  ]);
+  const orderedQuestionIds = sessionQuestions.map((sq) => sq.questionId);
+  const answersByParticipant = new Map<string, Map<string, boolean>>();
+  for (const a of answers) {
+    let m = answersByParticipant.get(a.participantId);
+    if (!m) {
+      m = new Map();
+      answersByParticipant.set(a.participantId, m);
+    }
+    m.set(a.questionId, a.isCorrect);
+  }
+  const streakByParticipant = new Map<string, number>();
+  for (const [participantId, m] of answersByParticipant) {
+    let streak = 0;
+    for (let i = orderedQuestionIds.length - 1; i >= 0; i--) {
+      if (m.get(orderedQuestionIds[i])) streak++;
+      else break;
+    }
+    streakByParticipant.set(participantId, streak);
+  }
+
+  io.to(hostRoom(gamePin)).emit(
+    "leaderboard:update",
+    ranked.slice(0, 5).map((e) => ({ ...e, streak: streakByParticipant.get(e.participantId) ?? 0 }))
+  );
 
   // Each student also learns who's ranked directly above them. Top-5 players don't
   // need this — they're already visible on the host's leaderboard — but it's free

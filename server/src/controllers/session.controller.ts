@@ -156,7 +156,8 @@ export const joinSession = asyncHandler(async (req: Request, res: Response) => {
   // score) instead of getting a duplicate row. This is also what makes "remove a
   // student, then let them rejoin" work cleanly: once removed, their old row (and
   // its deviceId) is gone, so this lookup finds nothing next time and falls through
-  // to create a brand-new one below.
+  // to create a brand-new one below. Returning students are let back in
+  // regardless of Lock Game — only a genuinely NEW join is blocked by it.
   if (typeof deviceId === "string" && deviceId) {
     const existing = await prisma.participant.findFirst({
       where: { sessionId: session.id, deviceId },
@@ -172,6 +173,10 @@ export const joinSession = asyncHandler(async (req: Request, res: Response) => {
       });
       return;
     }
+  }
+
+  if (getSessionSettings(session.id).lockGame) {
+    throw new ApiError(403, "The host has locked this game — new students can't join right now");
   }
 
   const participant = await prisma.participant.create({
@@ -288,6 +293,117 @@ export const removeParticipant = asyncHandler(async (req: AuthRequest, res: Resp
   res.json({ success: true, message: "Participant removed" });
 });
 
+// Host renames a participant WHILE the game is live. Distinct from the public,
+// self-service renameParticipant above (which blocks once ACTIVE, by design —
+// students shouldn't rename themselves mid-game) and from the ENDED-only
+// renameReportParticipant. Used by the new Participant Activity panel's
+// three-dot "Edit Name" action.
+export const renameParticipantByHost = asyncHandler(async (req: AuthRequest, res: Response) => {
+  const { sessionId, participantId } = req.params;
+  const { displayName } = req.body;
+
+  if (!displayName || displayName.trim().length < 2) {
+    throw new ApiError(400, "Display name must be at least 2 characters");
+  }
+
+  const session = await prisma.quizSession.findUnique({ where: { id: sessionId }, include: { quiz: true } });
+  if (!session || session.deletedAt) throw new ApiError(404, "Session not found");
+  const ownerId = session.quiz?.hostId ?? session.hostId;
+  if (ownerId !== req.hostId) throw new ApiError(403, "You do not have access to this session");
+
+  const participant = await prisma.participant.findUnique({ where: { id: participantId } });
+  if (!participant || participant.sessionId !== sessionId) throw new ApiError(404, "Participant not found");
+
+  const updated = await prisma.participant.update({
+    where: { id: participantId },
+    data: { displayName: displayName.trim() },
+  });
+
+  // Same broadcast the public rename flow already uses — keeps the waiting-room
+  // chips, leaderboard, and this new panel all in sync live. Guarded the same
+  // way removeParticipant is: an ENDED session's gamePin may now belong to a
+  // different, currently-live session (PIN reuse), so this only broadcasts
+  // while the game that owns this participant is actually still live.
+  if (session.status !== "ENDED") {
+    getIO().to(session.gamePin).emit("participant-renamed", {
+      participantId: updated.id,
+      displayName: updated.displayName,
+    });
+  }
+
+  res.json({ success: true, data: { participantId: updated.id, displayName: updated.displayName } });
+});
+
+// Live snapshot for the Participant Activity panel: who's answered the CURRENT
+// question so far and what they picked (feature 8), and how many questions
+// each participant has answered in total this session, right or wrong,
+// against how many questions exist overall (feature 9). Refetched by the
+// host whenever the panel is open and something changes, rather than
+// maintained as new in-memory socket state.
+export const getParticipantAnswerStatus = asyncHandler(async (req: AuthRequest, res: Response) => {
+  const { sessionId } = req.params;
+
+  const session = await prisma.quizSession.findUnique({
+    where: { id: sessionId },
+    include: {
+      quiz: {
+        include: {
+          questions: { where: { deletedAt: null }, orderBy: { order: "asc" }, include: { options: true } },
+        },
+      },
+      participants: { orderBy: { joinedAt: "asc" } },
+    },
+  });
+  if (!session || session.deletedAt) throw new ApiError(404, "Session not found");
+  const ownerId = session.quiz?.hostId ?? session.hostId;
+  if (ownerId !== req.hostId) throw new ApiError(403, "You do not have access to this session");
+
+  // currentQuestionIndex only advances once a question actually starts, so this
+  // correctly resolves to null before the game has started and to the most
+  // recently asked question both mid-question and while idle on its
+  // leaderboard — exactly the question "answeredCurrentQuestion" should refer
+  // to in both of those phases.
+  const currentQuestion =
+    session.status === "ACTIVE" && session.quiz ? session.quiz.questions[session.currentQuestionIndex] ?? null : null;
+
+  const [currentAnswers, totalCounts] = await Promise.all([
+    currentQuestion
+      ? prisma.answer.findMany({
+          where: { questionId: currentQuestion.id, participant: { sessionId } },
+          select: { participantId: true, selectedOptionId: true, isCorrect: true },
+        })
+      : Promise.resolve([]),
+    prisma.answer.groupBy({
+      by: ["participantId"],
+      where: { participant: { sessionId } },
+      _count: { _all: true },
+    }),
+  ]);
+
+  const answerByParticipant = new Map(currentAnswers.map((a) => [a.participantId, a]));
+  const totalByParticipant = new Map(totalCounts.map((t) => [t.participantId, t._count._all]));
+  const optionTextById = new Map((currentQuestion?.options ?? []).map((o) => [o.id, o.text]));
+
+  const participants = session.participants.map((p) => {
+    const answer = answerByParticipant.get(p.id);
+    return {
+      participantId: p.id,
+      displayName: p.displayName,
+      answeredCurrentQuestion: currentQuestion ? !!answer : null,
+      selectedOptionText: answer?.selectedOptionId ? optionTextById.get(answer.selectedOptionId) ?? null : null,
+      // null when not answered — the client only shows this once the
+      // question has actually ended (revealing phase), never during the
+      // live question phase itself, regardless of this field being present.
+      isCorrect: answer ? answer.isCorrect : null,
+      totalAnswered: totalByParticipant.get(p.id) ?? 0,
+    };
+  });
+  
+  res.json({
+    success: true,
+    data: { participants, totalQuestions: session.quiz?.questions.length ?? 0 },
+  });
+});
 
 export const getSessionParticipants = asyncHandler(async (req: AuthRequest, res: Response) => {
   const { sessionId } = req.params;

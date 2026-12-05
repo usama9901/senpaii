@@ -7,6 +7,8 @@ import SessionBrand from "../components/SessionBrand";
 import SettingsMenu from "../components/SettingsMenu";
 import ConfirmModal from "../components/ConfirmModal";
 import RichText from "../components/RichText";
+import MoreMenu from "../components/MoreMenu";
+import RenameModal from "../components/RenameModal";
 
 interface Participant {
   participantId: string;
@@ -34,6 +36,7 @@ interface LeaderboardEntry {
   displayName: string;
   score: number;
   rank: number;
+  streak?: number;
 }
 
 interface SessionSettings {
@@ -42,6 +45,7 @@ interface SessionSettings {
   allowNameEdit: boolean;
   allowReactions: boolean;
   shuffleOptionsPerStudent: boolean;
+  lockGame: boolean;
 }
 
 type Phase = "waiting" | "intro" | "question" | "revealed" | "leaderboard" | "ended";
@@ -112,16 +116,111 @@ function HostLobbyScreen() {
   const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [answeredCount, setAnsweredCount] = useState(0);
   const [optionCounts, setOptionCounts] = useState<Record<string, number>>({});
-  const [settings, setSettings] = useState<SessionSettings>({ autoplay: false, showQaToStudents: true, allowNameEdit: false, allowReactions: true, shuffleOptionsPerStudent: false });
+  const [settings, setSettings] = useState<SessionSettings>({ autoplay: false, showQaToStudents: true, allowNameEdit: false, allowReactions: true, shuffleOptionsPerStudent: false, lockGame: false });
   // Live emoji reactions from students — ephemeral pop-ups only, nothing
   // stored. Each auto-dismisses a few seconds after arriving. These only
   // ever arrive while a student is on their joining screen (server-enforced
   // in socket/index.ts), but this listener itself doesn't need to care about
   // phase — it just displays whatever comes in.
-  const [reactions, setReactions] = useState<{ id: string; displayName: string; emoji: string }[]>([]);
+  const [reactions, setReactions] = useState<{ id: string; displayName: string; emoji: string; x: number }[]>([]);
   const [correctionNotice, setCorrectionNotice] = useState("");
   const [removeTarget, setRemoveTarget] = useState<Participant | null>(null);
+  const [renameTarget, setRenameTarget] = useState<Participant | null>(null);
+
+  // ---------- Participant Activity panel (Features 8 & 9) ----------
+  // One shared panel for both: clicking the "X / Y answered" chip during a
+  // question (feature 8) and a new button on the leaderboard (feature 9) open
+  // the same panel — it always shows both "answered this question" and
+  // "total answered", so either trigger gets a strict superset of what was
+  // asked for. Refetched on open and again whenever something changes.
+  interface ActivityRow {
+    participantId: string;
+    displayName: string;
+    answeredCurrentQuestion: boolean | null;
+    selectedOptionText: string | null;
+    isCorrect: boolean | null;
+    totalAnswered: number;
+  }
+  const [showActivityPanel, setShowActivityPanel] = useState(false);
+  const [activityRows, setActivityRows] = useState<ActivityRow[]>([]);
+  const [activityTotalQuestions, setActivityTotalQuestions] = useState(0);
+  const [activityLoading, setActivityLoading] = useState(false);
+  // Click-outside-to-close + the two trigger buttons (so clicking either of
+  // them is never mistaken for an "outside" click, which would immediately
+  // re-close a panel that the same click just opened or toggled).
+  const activityPanelRef = useRef<HTMLDivElement>(null);
+  const answeredCountButtonRef = useRef<HTMLButtonElement>(null);
+  const participantsButtonRef = useRef<HTMLButtonElement>(null);
+  // Mirrors showActivityPanel so the socket handlers below (whose closures are
+  // set up once, in the effect further down) can check the LATEST open/closed
+  // state without needing to be re-subscribed every time it changes.
+  const showActivityPanelRef = useRef(false);
+  useEffect(() => {
+    showActivityPanelRef.current = showActivityPanel;
+  }, [showActivityPanel]);
+
+  const fetchActivityStatus = () => {
+    setActivityLoading(true);
+    api
+      .get(`/sessions/${sessionId}/participants/answer-status`)
+      .then((res) => {
+        setActivityRows(res.data.data.participants);
+        setActivityTotalQuestions(res.data.data.totalQuestions ?? 0);
+      })
+      .catch((err) => console.error("Could not load participant activity:", err))
+      .finally(() => setActivityLoading(false));
+  };
+
+  // Shared by both trigger points (the "answered" chip during a question, and
+  // the "Participants" button on the leaderboard) — clicking the same control
+  // again closes the panel instead of just refetching into an already-open one.
+  const toggleActivityPanel = () => {
+    setShowActivityPanel((prev) => {
+      const next = !prev;
+      if (next) fetchActivityStatus();
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    if (!showActivityPanel) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        activityPanelRef.current?.contains(target) ||
+        answeredCountButtonRef.current?.contains(target) ||
+        participantsButtonRef.current?.contains(target)
+      )
+        return;
+      setShowActivityPanel(false);
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, [showActivityPanel]);
+
+  const handleSaveRename = async (newName: string) => {
+    if (!renameTarget) return;
+    await api.put(`/sessions/${sessionId}/participants/${renameTarget.participantId}/host-rename`, {
+      displayName: newName,
+    });
+    // The actual list/leaderboard update happens via the existing
+    // "participant-renamed" socket broadcast, same as every other rename path.
+    setRenameTarget(null);
+  };
+
   const [confirmEndSession, setConfirmEndSession] = useState(false);
+  // Feature 4: End Session Now — distinct from confirmEndSession above (which
+  // only ever fires from the WAITING screen's own button and uses the
+  // existing delete-based flow for a never-started game). This one finalizes
+  // a game that's already ACTIVE as ENDED, preserving the report. Wired to a
+  // button once SettingsMenu.tsx is in hand — see the confirm modal below.
+  const [confirmEndNow, setConfirmEndNow] = useState(false);
+  const handleConfirmEndNow = () => {
+    setConfirmEndNow(false);
+    socket.emit("host:end-session-now", { sessionId });
+    // game:ended (already listened for above) drives the actual transition
+    // to the "ended" phase/podium, same as a natural end.
+  };
   const [endingSession, setEndingSession] = useState(false);
   // Where "← Leave" and a completed End Session both go — the quiz's own question
   // creation page, since Open Lobby now lives there rather than a general session list.
@@ -152,6 +251,12 @@ function HostLobbyScreen() {
 
     socket.on("participant-renamed", ({ participantId, displayName }: { participantId: string; displayName: string }) => {
       setParticipants((prev) => prev.map((p) => (p.participantId === participantId ? { ...p, displayName } : p)));
+      // Keeps the frozen final leaderboard (what Podium actually renders from,
+      // via the leaderboard:update snapshot taken right as the game ended) in
+      // sync too — without this, a rename made via the student's own Edit
+      // button at Game Over would update the report but silently miss the
+      // Podium display, since Podium never re-reads participants directly.
+      setLeaderboard((prev) => prev.map((e) => (e.participantId === participantId ? { ...e, displayName } : e)));
     });
 
     socket.on("participant-removed", ({ participantId }: { participantId: string }) => {
@@ -181,6 +286,7 @@ function HostLobbyScreen() {
 
     socket.on("answer:count", ({ answered }: { answered: number }) => {
       setAnsweredCount(answered);
+      if (showActivityPanelRef.current) fetchActivityStatus();
     });
 
     socket.on("question:stats", ({ counts }: { counts: Record<string, number> }) => {
@@ -202,6 +308,7 @@ function HostLobbyScreen() {
     });
 
     socket.on("leaderboard:update", (data: LeaderboardEntry[]) => {
+      if (showActivityPanelRef.current) fetchActivityStatus();
       // First (FLIP): capture where each row currently sits, before the reorder.
       const first: Record<string, number> = {};
       Object.entries(rowRefs.current).forEach(([id, el]) => {
@@ -237,10 +344,17 @@ function HostLobbyScreen() {
     socket.on("game:ended", () => setPhase("ended"));
     socket.on("settings:update", (s: SessionSettings) => setSettings(s));
     socket.on("reaction:new", (r: { id: string; displayName: string; emoji: string }) => {
-      setReactions((prev) => [...prev, r]);
+      // Pushed much closer to the true LEFT (6-14%) / RIGHT (86-94%) edge —
+      // safe to do now that the render below centers each reaction ON its x%
+      // point for the whole animation (see the updated keyframes), rather
+      // than anchoring by its left edge, which is what previously made
+      // pushing further out risk clipping off-screen.
+      const x = Math.random() < 0.5 ? Math.random() * 8 + 6 : Math.random() * 8 + 86;
+      const withPos = { ...r, x };
+      setReactions((prev) => [...prev, withPos]);
       setTimeout(() => {
         setReactions((prev) => prev.filter((x) => x.id !== r.id));
-      }, 3000);
+      }, 5000);
     });
     socket.on("error-message", (msg: string) => console.error("Server says:", msg));
 
@@ -404,7 +518,7 @@ function HostLobbyScreen() {
           },
           {
             key: "allowReactions",
-            label: "Enable emoji reactions (joining screen only)",
+            label: "Enable emoji reactions",
             checked: settings.allowReactions,
             onChange: (v) => updateSetting("allowReactions", v),
           },
@@ -414,7 +528,22 @@ function HostLobbyScreen() {
             checked: settings.shuffleOptionsPerStudent,
             onChange: (v) => updateSetting("shuffleOptionsPerStudent", v),
           },
+          {
+            key: "lockGame",
+            label: "Lock game (block new students from joining)",
+            checked: settings.lockGame,
+            onChange: (v) => updateSetting("lockGame", v),
+          },
         ]}
+        // Only offered once a game has actually started and hasn't finished —
+        // the WAITING screen already has its own dedicated End Session
+        // button (a different, delete-based flow for a never-played game),
+        // and there's nothing left to end once "ended".
+        actionButton={
+          phase !== "waiting" && phase !== "ended"
+            ? { label: "End Session Now", onClick: () => setConfirmEndNow(true) }
+            : undefined
+        }
       />
       {correctionNotice && (
         <div className="fixed top-6 left-1/2 -translate-x-1/2 z-30 bg-brand-accent text-black font-bold px-4 py-2 rounded-lg shadow-lg">
@@ -422,19 +551,30 @@ function HostLobbyScreen() {
         </div>
       )}
 
-      {reactions.length > 0 && (
-        <div className="fixed bottom-6 left-6 z-30 flex flex-col-reverse gap-2 pointer-events-none">
-          {reactions.map((r) => (
-            <div
-              key={r.id}
-              className="chrome-panel border border-brand-text/10 rounded-full px-4 py-2 flex items-center gap-2 shadow-lg animate-bounce"
-            >
-              <span className="text-2xl">{r.emoji}</span>
-              <span className="font-semibold text-sm truncate max-w-[10rem]">{r.displayName}</span>
-            </div>
-          ))}
-        </div>
-      )}
+      {/* Floats upward across the screen and fades out — replaces the old
+          fixed bottom-left stack. Each reaction gets its own random
+          horizontal slot (set once, at creation) so several at once spread
+          out rather than overlapping. */}
+      <style>{`
+        @keyframes reactionFloatUp {
+          0% { transform: translateX(-50%) translateY(0) scale(1); opacity: 1; }
+          100% { transform: translateX(-50%) translateY(-70vh) scale(1.15); opacity: 0; }
+        }
+      `}</style>
+      <div className="fixed inset-0 z-30 pointer-events-none overflow-hidden">
+        {reactions.map((r) => (
+          <div
+            key={r.id}
+            style={{ left: `${r.x}%`, animation: "reactionFloatUp 5s ease-out forwards" }}
+            className="absolute bottom-6 flex flex-col items-center"
+          >
+            <span className="text-3xl">{r.emoji}</span>
+            <span className="chrome-panel border border-brand-text/10 text-xs font-semibold px-2 py-0.5 rounded-full mt-1 truncate max-w-[8rem]">
+              {r.displayName}
+            </span>
+          </div>
+        ))}
+      </div>
 
       {/* Persistent PIN, visible once the game is live — lets a student mid-join.
           The waiting screen already shows a much bigger centered PIN, so this one is
@@ -544,9 +684,14 @@ function HostLobbyScreen() {
               Question {question.questionNumber} / {question.totalQuestions}
             </span>
             <div className="flex items-center gap-4">
-              <span className="text-lg chrome-panel border border-brand-text/10 rounded-lg px-4 py-2">
+              <button
+                ref={answeredCountButtonRef}
+                onClick={toggleActivityPanel}
+                title="View who has answered"
+                className="text-lg chrome-panel border border-brand-text/10 rounded-lg px-4 py-2 hover:bg-brand-text/10 transition"
+              >
                 <span className="font-extrabold text-brand-accent">{answeredCount}</span> / {participants.length} answered
-              </span>
+              </button>
               <span className="text-3xl font-extrabold text-brand-accent">{timeLeft}s</span>
               <button
                 onClick={handleSkipTimer}
@@ -677,7 +822,17 @@ function HostLobbyScreen() {
             {/* Top 5 by total points (every question except the last) */}
             {!isLastQuestion && (
               <div>
-                <h2 className="text-2xl font-bold text-center mb-6 text-brand-accent">Top 5</h2>
+                <div className="flex items-center justify-center gap-3 mb-6">
+                  <h2 className="text-2xl font-bold text-brand-accent">Top 5</h2>
+                  <button
+                    ref={participantsButtonRef}
+                    onClick={toggleActivityPanel}
+                    title="View participant activity"
+                    className="text-sm bg-slate-800 hover:bg-slate-700 border border-brand-text/10 text-brand-text hover:text-white font-semibold px-3 py-1.5 rounded-lg transition"
+                  >
+                    👥 Participants
+                  </button>
+                </div>
                 <div className="space-y-2 mb-8">
                   {leaderboard.map((entry) => (
                     <div
@@ -693,6 +848,13 @@ function HostLobbyScreen() {
                         {entry.rank}
                       </span>
                       <span className="flex-1 font-medium truncate">{entry.displayName}</span>
+                      {/* Only shown once genuinely "on a streak" (2+) — hiding
+                          it at 0/1 keeps the row from feeling cluttered. */}
+                      {(entry.streak ?? 0) >= 2 && (
+                        <span className="flex items-center gap-0.5 text-orange-400 font-bold text-sm shrink-0">
+                          🔥{entry.streak}
+                        </span>
+                      )}
                       <span className="font-extrabold text-2xl text-brand-accent">{entry.score}</span>
                       <RankArrow direction={rankMovement[entry.participantId]} />
                     </div>
@@ -726,6 +888,89 @@ function HostLobbyScreen() {
         onCancel={() => setRemoveTarget(null)}
       />
 
+      <RenameModal
+        open={!!renameTarget}
+        initialValue={renameTarget?.displayName || ""}
+        onCancel={() => setRenameTarget(null)}
+        onSave={handleSaveRename}
+      />
+
+      {/* Participant Activity panel (Features 8 & 9) — slides in from the
+          left with no full-screen backdrop, so the host can keep interacting
+          with everything else (Next Question, Settings, etc.) while it's open. */}
+      <div
+        ref={activityPanelRef}
+        className={`fixed top-0 left-0 bottom-0 z-40 w-80 bg-slate-900 border-r border-brand-text/10 shadow-2xl shadow-black/50 transition-transform duration-300 ${
+          showActivityPanel ? "translate-x-0" : "-translate-x-full"
+        }`}
+      >
+        <div className="flex justify-between items-center p-4 border-b border-brand-text/10">
+          <h3 className="font-bold text-brand-text">Participants</h3>
+          <button
+            onClick={() => setShowActivityPanel(false)}
+            aria-label="Close"
+            className="w-8 h-8 flex items-center justify-center rounded-lg text-brand-text/60 hover:bg-brand-text/10 hover:text-brand-text"
+          >
+            ✕
+          </button>
+        </div>
+        <div className="overflow-y-auto h-[calc(100%-57px)] p-3 space-y-2">
+          {activityLoading && activityRows.length === 0 && <p className="text-slate-400 text-sm px-2">Loading...</p>}
+          {!activityLoading && activityRows.length === 0 && (
+            <p className="text-slate-400 text-sm px-2">No participants yet.</p>
+          )}
+          {activityRows.map((row) => (
+            <div
+              key={row.participantId}
+              className="bg-slate-800 border border-brand-text/10 rounded-xl px-3 py-2.5 flex items-center gap-2"
+            >
+              <div className="flex-1 min-w-0">
+                <p className="font-medium text-brand-text truncate">{row.displayName}</p>
+                <p className="text-slate-400 text-xs mt-0.5">
+                  {row.answeredCurrentQuestion === null ? (
+                    "Game not started yet"
+                  ) : phase === "question" ? (
+                    // Question phase: never reveal WHAT they picked or whether
+                    // it's right — only that they've answered at all.
+                    row.answeredCurrentQuestion ? (
+                      <span className="text-green-400">✓ Answered</span>
+                    ) : (
+                      <span className="text-brand-error">✗ Not answered yet</span>
+                    )
+                  ) : row.answeredCurrentQuestion ? (
+                    // Revealing phase (or later): correctness is now known.
+                    row.isCorrect ? (
+                      <span className="text-green-500 font-semibold">
+                        ✓ Correct{row.selectedOptionText ? `: "${row.selectedOptionText}"` : ""}
+                      </span>
+                    ) : (
+                      <span className="text-red-500 font-semibold">
+                        ✗ Wrong{row.selectedOptionText ? `: "${row.selectedOptionText}"` : ""}
+                      </span>
+                    )
+                  ) : (
+                    <span className="text-brand-error">✗ Not answered yet</span>
+                  )}
+                </p>
+                <p className="text-slate-500 text-xs mt-0.5">
+                  Answered {row.totalAnswered} of {activityTotalQuestions} question{activityTotalQuestions !== 1 ? "s" : ""} overall
+                </p>
+              </div>
+              <MoreMenu
+                items={[
+                  { label: "Edit Name", onClick: () => setRenameTarget({ participantId: row.participantId, displayName: row.displayName }) },
+                  {
+                    label: "Delete",
+                    onClick: () => setRemoveTarget({ participantId: row.participantId, displayName: row.displayName }),
+                    danger: true,
+                  },
+                ]}
+              />
+            </div>
+          ))}
+        </div>
+      </div>
+
       <ConfirmModal
         open={confirmEndSession}
         title="End this session?"
@@ -733,6 +978,15 @@ function HostLobbyScreen() {
         confirmLabel="End Session"
         onConfirm={handleConfirmEndSession}
         onCancel={() => setConfirmEndSession(false)}
+      />
+
+      <ConfirmModal
+        open={confirmEndNow}
+        title="End session now?"
+        message="End this game now, before all questions are asked? Every answer submitted so far is kept, and the report will be available right away — this does not delete anything."
+        confirmLabel="End Session"
+        onConfirm={handleConfirmEndNow}
+        onCancel={() => setConfirmEndNow(false)}
       />
     </div>
   );

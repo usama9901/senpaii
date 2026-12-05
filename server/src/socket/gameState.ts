@@ -82,8 +82,9 @@ export interface SessionSettings {
   autoplay: boolean; // auto-advance to the next question once the timer runs out
   showQaToStudents: boolean; // show the question text + answer options on student screens too
   allowNameEdit: boolean; // lets a student use Edit at the very end of the game (Game Over reveal)
-  allowReactions: boolean; // lets students send emoji reactions, joining (WAITING) screen only
+  allowReactions: boolean; // lets students send emoji reactions, joining (WAITING) screen or an idle leaderboard
   shuffleOptionsPerStudent: boolean; // randomizes the order of answer options for each student, per question
+  lockGame: boolean; // off by default — when on, blocks any NEW student from joining; already-joined students are unaffected
 }
 
 const DEFAULT_SETTINGS: SessionSettings = {
@@ -92,6 +93,7 @@ const DEFAULT_SETTINGS: SessionSettings = {
   allowNameEdit: false,
   allowReactions: true,
   shuffleOptionsPerStudent: false,
+  lockGame: false,
 };
 
 const sessionSettings = new Map<string, SessionSettings>();

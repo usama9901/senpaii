@@ -48,6 +48,11 @@ function QuestionPreviewModal({
   onClose: () => void;
   onEdit: () => void;
 }) {
+  const hasAnswer = question.answer && !isRichTextEmpty(question.answer);
+  const hasTimer = question.timeLimit != null;
+  const hasLimit = question.responseLimit != null;
+  const hasMeta = hasTimer || hasLimit;
+
   return createPortal(
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={onClose}>
       <div
@@ -68,6 +73,26 @@ function QuestionPreviewModal({
             </button>
           </div>
         </div>
+
+        {/* Timer / response limit: shown together as a single meta line, only
+            when at least one is actually set — matches the "no empty fields"
+            rule exactly, same spirit as how this modal already omits options
+            entirely for QOD (free-typed responses, no multiple choice). */}
+        {hasMeta && (
+          <p className="text-neutral-400 text-sm mt-3">
+            {hasTimer && `${(question.timeLimit as number) / 60} minute${(question.timeLimit as number) / 60 !== 1 ? "s" : ""}`}
+            {hasTimer && hasLimit && " · "}
+            {hasLimit && `${question.responseLimit} response${question.responseLimit !== 1 ? "s" : ""} max`}
+          </p>
+        )}
+
+        {/* Reference answer: only when one is actually set on this question. */}
+        {hasAnswer && (
+          <div className="mt-4 pt-4 border-t border-brand-text/10">
+            <p className="text-neutral-500 text-xs uppercase tracking-wide mb-1">Reference answer</p>
+            <RichText html={question.answer as string} className="text-white text-lg" />
+          </div>
+        )}
       </div>
     </div>,
     document.body

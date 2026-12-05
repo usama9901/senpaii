@@ -14,6 +14,10 @@ interface Props {
   disabled?: boolean; // icon shown but not clickable (e.g. Feedback, no settings yet)
   emptyMessage?: string; // shown when toggles is empty/undefined (not disabled)
   fixed?: boolean; // true = fixed top-right corner (Game PIN); false = inline (QOD/Feedback)
+  // A single destructive action button (e.g. "End Session Now"), always
+  // rendered LAST — after every toggle, including the built-in Light Mode
+  // one — regardless of how many toggles the caller passes in or adds later.
+  actionButton?: { label: string; onClick: () => void };
 }
 
 const MENU_WIDTH = 280;
@@ -24,6 +28,7 @@ export default function SettingsMenu({
   disabled = false,
   emptyMessage = "No settings yet",
   fixed = false,
+  actionButton,
 }: Props) {
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState({ top: 0, left: 0 });
@@ -126,6 +131,20 @@ export default function SettingsMenu({
                 </label>
               ))}
             </div>
+
+            {actionButton && (
+              <div className="mt-2 pt-2 border-t border-brand-text/10">
+                <button
+                  onClick={() => {
+                    setOpen(false);
+                    actionButton.onClick();
+                  }}
+                  className="w-full bg-slate-800 hover:bg-red-600 border border-brand-text/10 text-red-400 hover:text-white font-bold py-2 rounded-lg text-sm transition-colors"
+                >
+                  {actionButton.label}
+                </button>
+              </div>
+            )}
           </div>,
           document.body
         )}
