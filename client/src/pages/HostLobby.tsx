@@ -46,9 +46,10 @@ interface SessionSettings {
   allowReactions: boolean;
   shuffleOptionsPerStudent: boolean;
   lockGame: boolean;
+  tabSwitchLimit: number;
 }
 
-type Phase = "waiting" | "intro" | "question" | "revealed" | "leaderboard" | "ended";
+type Phase = "waiting" | "countdown" | "intro" | "question" | "revealed" | "leaderboard" | "ended";
 
 const optionColors = ["bg-red-600", "bg-blue-600", "bg-yellow-500", "bg-green-600"];
 // Fixed per-tile text, independent of theme — matches the confirmed choice on
@@ -116,7 +117,7 @@ function HostLobbyScreen() {
   const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [answeredCount, setAnsweredCount] = useState(0);
   const [optionCounts, setOptionCounts] = useState<Record<string, number>>({});
-  const [settings, setSettings] = useState<SessionSettings>({ autoplay: false, showQaToStudents: true, allowNameEdit: false, allowReactions: true, shuffleOptionsPerStudent: false, lockGame: false });
+  const [settings, setSettings] = useState<SessionSettings>({ autoplay: false, showQaToStudents: true, allowNameEdit: false, allowReactions: true, shuffleOptionsPerStudent: false, lockGame: false, tabSwitchLimit: 3 });
   // Live emoji reactions from students — ephemeral pop-ups only, nothing
   // stored. Each auto-dismisses a few seconds after arriving. These only
   // ever arrive while a student is on their joining screen (server-enforced
@@ -208,6 +209,7 @@ function HostLobbyScreen() {
     setRenameTarget(null);
   };
 
+  const [countdownNumber, setCountdownNumber] = useState(5);
   const [confirmEndSession, setConfirmEndSession] = useState(false);
   // Feature 4: End Session Now — distinct from confirmEndSession above (which
   // only ever fires from the WAITING screen's own button and uses the
@@ -342,6 +344,7 @@ function HostLobbyScreen() {
     });
 
     socket.on("game:ended", () => setPhase("ended"));
+    socket.on("game:countdown-start", () => setPhase("countdown"));
     socket.on("settings:update", (s: SessionSettings) => setSettings(s));
     socket.on("reaction:new", (r: { id: string; displayName: string; emoji: string }) => {
       // Pushed much closer to the true LEFT (6-14%) / RIGHT (86-94%) edge —
@@ -371,12 +374,20 @@ function HostLobbyScreen() {
       socket.off("question:corrected");
       socket.off("leaderboard:update");
       socket.off("game:ended");
+      socket.off("game:countdown-start");
       socket.off("settings:update");
       socket.off("reaction:new");
       socket.off("error-message");
       socket.disconnect();
     };
   }, [sessionId]);
+
+  useEffect(() => {
+    if (phase !== "countdown") return;
+    setCountdownNumber(5);
+    const interval = setInterval(() => setCountdownNumber((n) => Math.max(0, n - 1)), 1000);
+    return () => clearInterval(interval);
+  }, [phase]);
 
   useEffect(() => {
     if (phase !== "question" || timeLeft <= 0) return;
@@ -405,7 +416,9 @@ function HostLobbyScreen() {
   }, [leaderboard, phase]);
 
   const handleNextQuestion = () => socket.emit("host:next-question", { sessionId, gamePin });
+  const handleStartCountdown = () => socket.emit("host:start-countdown", { sessionId });
   const handleSkipTimer = () => socket.emit("host:skip-timer", { sessionId, gamePin });
+  const handleResetTabSwitches = () => socket.emit("host:reset-tab-switches", { sessionId });
 
   // Only reachable while this question's own leaderboard is on screen — the
   // overlay triggering this is itself scoped to the leaderboard-phase JSX below,
@@ -447,7 +460,9 @@ function HostLobbyScreen() {
     }
   };
 
-  const updateSetting = (key: keyof SessionSettings, value: boolean) => {
+  // Widened to accept a number too — tabSwitchLimit is the one non-boolean
+  // setting, so this one function still covers every setting on this page.
+  const updateSetting = (key: keyof SessionSettings, value: boolean | number) => {
     setSettings((prev) => ({ ...prev, [key]: value }));
     socket.emit("host:update-settings", { sessionId, settings: { [key]: value } });
   };
@@ -464,7 +479,8 @@ function HostLobbyScreen() {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return; // defensive; no text inputs on this page
       e.preventDefault();
-      handleNextQuestion();
+      if (phase === "waiting") handleStartCountdown();
+      else handleNextQuestion();
     };
 
     window.addEventListener("keydown", handleKeyDown);
@@ -535,6 +551,16 @@ function HostLobbyScreen() {
             onChange: (v) => updateSetting("lockGame", v),
           },
         ]}
+        selects={[
+          {
+            key: "tabSwitchLimit",
+            label: "Tab-switch limit",
+            value: settings.tabSwitchLimit,
+            options: [3, 4, 5],
+            onChange: (v) => updateSetting("tabSwitchLimit", v),
+          },
+        ]}
+        resetButton={{ label: "Reset tab-switch counts", onClick: handleResetTabSwitches }}
         // Only offered once a game has actually started and hasn't finished —
         // the WAITING screen already has its own dedicated End Session
         // button (a different, delete-based flow for a never-played game),
@@ -579,7 +605,7 @@ function HostLobbyScreen() {
       {/* Persistent PIN, visible once the game is live — lets a student mid-join.
           The waiting screen already shows a much bigger centered PIN, so this one is
           only needed once that big version is gone. */}
-      {(phase !== "waiting" && phase !== "ended" && !isLastQuestion) && gamePin && (
+      {(phase !== "waiting" && phase !== "countdown" && phase !== "ended" && !isLastQuestion) && gamePin && (
         <>
           {phase === "leaderboard" && question && (
             <div className="chrome-panel fixed top-6 left-6 z-20 border border-brand-text/10 rounded-lg px-4 py-2">
@@ -650,13 +676,21 @@ function HostLobbyScreen() {
           </div>
           {participants.length === 0 && <p className="text-brand-text mb-10">Waiting for players to join...</p>}
           <button
-            onClick={handleNextQuestion}
+            onClick={handleStartCountdown}
             disabled={participants.length === 0}
             className="bg-brand-accent hover:bg-brand-accent-hover text-black font-bold px-8 py-4 rounded-xl text-lg disabled:opacity-40"
           >
             Start Game
           </button>
           </div>
+        </div>
+      )}
+
+      {phase === "countdown" && (
+        <div className="flex-1 flex items-center justify-center">
+          <span className="text-8xl font-extrabold text-brand-accent">
+            {countdownNumber > 0 ? countdownNumber : "Let's Start!"}
+          </span>
         </div>
       )}
 

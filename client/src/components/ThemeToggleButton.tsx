@@ -13,9 +13,15 @@ const iconProps = {
 
 type Position = "bottom-left" | "top-right";
 
+// Safe-area-aware offsets, same reasoning as SessionBrand's own fix — keeps
+// this button clear of a notch/dynamic-island (top-right) or the home
+// indicator (bottom-left) on phones that have one, with zero effect on
+// devices that don't.
 const positionClass: Record<Position, string> = {
-  "bottom-left": "fixed bottom-4 left-4 md:bottom-6 md:left-6",
-  "top-right": "fixed top-4 right-4 md:top-6 md:right-6",
+  "bottom-left":
+    "fixed left-4 md:left-6 bottom-[calc(1rem+env(safe-area-inset-bottom,0px))] md:bottom-[calc(1.5rem+env(safe-area-inset-bottom,0px))]",
+  "top-right":
+    "fixed right-4 md:right-6 top-[calc(1rem+env(safe-area-inset-top,0px))] md:top-[calc(1.5rem+env(safe-area-inset-top,0px))]",
 };
 
 // A floating theme toggle for pages with no AccountMenu (public pages, gameplay

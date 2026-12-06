@@ -478,6 +478,27 @@ export function initSocket(httpServer: HTTPServer): SocketIOServer {
       }
     });
 
+    socket.on("host:start-countdown", async ({ sessionId }) => {
+      try {
+        const gamePin = await getGamePin(sessionId);
+        io.to(gamePin).emit("game:countdown-start");
+        setTimeout(() => {
+          advanceToNextQuestion(sessionId).catch(console.error);
+        }, 5000);
+      } catch (err: any) {
+        socket.emit("error-message", err.message || "Could not start the game");
+      }
+    });
+
+    socket.on("host:reset-tab-switches", async ({ sessionId }) => {
+      try {
+        const gamePin = await getGamePin(sessionId);
+        io.to(gamePin).emit("tab-switch:reset");
+      } catch (err: any) {
+        socket.emit("error-message", err.message || "Could not reset tab switches");
+      }
+    });
+
     socket.on("disconnect", () => {});
   });
 

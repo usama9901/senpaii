@@ -85,6 +85,7 @@ export interface SessionSettings {
   allowReactions: boolean; // lets students send emoji reactions, joining (WAITING) screen or an idle leaderboard
   shuffleOptionsPerStudent: boolean; // randomizes the order of answer options for each student, per question
   lockGame: boolean; // off by default — when on, blocks any NEW student from joining; already-joined students are unaffected
+  tabSwitchLimit: number; // how many times a student can switch away before being disqualified for the rest of the game; set once before Start
 }
 
 const DEFAULT_SETTINGS: SessionSettings = {
@@ -94,6 +95,7 @@ const DEFAULT_SETTINGS: SessionSettings = {
   allowReactions: true,
   shuffleOptionsPerStudent: false,
   lockGame: false,
+  tabSwitchLimit: 3,
 };
 
 const sessionSettings = new Map<string, SessionSettings>();

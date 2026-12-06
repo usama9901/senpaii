@@ -65,7 +65,13 @@ const EMOJI_CATEGORIES: Record<string, string[]> = {
 };
 const EMOJI_CATEGORY_KEYS = Object.keys(EMOJI_CATEGORIES);
 
-type Phase = "loading" | "waiting" | "intro" | "question" | "answered" | "leaderboard" | "ended" | "removed";
+// Feature-detected once, at module load — false on iOS Safari (which has no
+// Fullscreen API for ordinary page content), so the prompt/button simply
+// never renders there, with no explicit iOS sniffing needed.
+const SUPPORTS_FULLSCREEN =
+  typeof document !== "undefined" && typeof document.documentElement?.requestFullscreen === "function";
+
+type Phase = "loading" | "waiting" | "countdown" | "intro" | "question" | "answered" | "leaderboard" | "ended" | "removed";
 
 const optionColors = ["bg-red-600", "bg-blue-600", "bg-yellow-500", "bg-green-600"];
 
@@ -103,6 +109,31 @@ function loadStreakHistory(participantId: string | undefined): { questionId: str
     // ignore
   }
   return [];
+}
+
+// Tab-switch count and the permanent game-wide disqualification it can
+// trigger — both persisted so a refresh can't be used to reset either one.
+const tabSwitchStorageKey = (participantId: string) => `playGameTabSwitch:${participantId}`;
+const gameDisqualifiedStorageKey = (participantId: string) => `playGameDisqualified:${participantId}`;
+
+function loadTabSwitchCount(participantId: string | undefined): number {
+  if (!participantId) return 0;
+  try {
+    const raw = sessionStorage.getItem(tabSwitchStorageKey(participantId));
+    if (raw) return Number(raw) || 0;
+  } catch (err) {
+    // ignore
+  }
+  return 0;
+}
+
+function loadGameDisqualified(participantId: string | undefined): boolean {
+  if (!participantId) return false;
+  try {
+    return sessionStorage.getItem(gameDisqualifiedStorageKey(participantId)) === "1";
+  } catch (err) {
+    return false;
+  }
 }
 
 // Same pattern as the QOD student pages: navigate() state only survives while this
@@ -228,6 +259,36 @@ export default function PlayGame() {
   const reactionPanelRef = useRef<HTMLDivElement>(null);
   const reactionButtonRef = useRef<HTMLButtonElement>(null);
 
+  // ---------- Anti-cheat: tab-switch limit (all platforms) ----------
+  // Restored from sessionStorage on mount, same pattern as the streak
+  // history above — both persist for the WHOLE game (never reset per
+  // question), so a refresh can't be used to reset the count or undo a
+  // disqualification already triggered.
+  const [tabSwitchLimit, setTabSwitchLimit] = useState(3); // from settings:update, see below
+  const [tabSwitchCount, setTabSwitchCount] = useState(() => loadTabSwitchCount(state?.participantId));
+  const [gameDisqualified, setGameDisqualified] = useState(() => loadGameDisqualified(state?.participantId));
+  const [showTabSwitchWarning, setShowTabSwitchWarning] = useState(false);
+  const warningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [countdownNumber, setCountdownNumber] = useState(5);
+
+  // ---------- Anti-cheat: full-screen / split-screen (desktop, non-iOS) ----------
+  // Disqualifies only the CURRENT question (reset to null at the start of
+  // every new question) — distinct from gameDisqualified above, which is
+  // permanent for the rest of the game.
+  const [questionDisqualifyReason, setQuestionDisqualifyReason] = useState<"fullscreen" | null>(null);
+  // Based on the device's screen size, not the current window size — so
+  // resizing/split-screening a desktop browser window never reclassifies it
+  // as mobile (the previous matchMedia(min-width) approach did exactly that).
+  const [isDesktopViewport] = useState(() => typeof window !== "undefined" && window.screen.width >= 768);
+  const [isFullscreen, setIsFullscreen] = useState(() => !!document.fullscreenElement);
+  const [showFullscreenPrompt, setShowFullscreenPrompt] = useState(false);
+  // Ensures the forced, full-takeover prompt is only ever auto-shown once —
+  // on the first question — per the requirement. Recovering after an actual
+  // exit reuses showFullscreenPrompt itself (see the fullscreenchange effect
+  // below), which is a reactive response to a real event, not a repeated nag.
+  const hasShownFullscreenPromptRef = useRef(false);
+  const wasFullscreenRef = useRef(isFullscreen);
+
   // Lets the student fix their name before the host starts the game.
   const [displayName, setDisplayName] = useState(state?.displayName || "");
   const [editingName, setEditingName] = useState(false);
@@ -258,7 +319,11 @@ export default function PlayGame() {
     if (phase === "removed") {
       try {
         sessionStorage.removeItem(ROOM_KEY);
-        if (state) sessionStorage.removeItem(streakStorageKey(state.participantId));
+        if (state) {
+          sessionStorage.removeItem(streakStorageKey(state.participantId));
+          sessionStorage.removeItem(tabSwitchStorageKey(state.participantId));
+          sessionStorage.removeItem(gameDisqualifiedStorageKey(state.participantId));
+        }
       } catch (err) {
         // ignore
       }
@@ -283,6 +348,7 @@ export default function PlayGame() {
       setIntro(data);
       setLastResult(null);
       setAnswerProgress(null); // a new question — any previous count no longer applies
+      setQuestionDisqualifyReason(null); // fullscreen/split-screen disqualification is per-question only
       setIntroBar("100%");
       setPhase("intro");
       setTimeout(() => setIntroBar("0%"), 50); // starts the shrinking bar, same mechanism as HostLobby's own
@@ -296,6 +362,7 @@ export default function PlayGame() {
         setTimeLeft(q.timeLimit);
         setFrozenTimeLeft(null); // fresh question (or a reconnect) — no submit-time snapshot yet
         setAnswerProgress(null); // fresh question — clear any stale count from before
+        setQuestionDisqualifyReason(null); // fullscreen/split-screen disqualification is per-question only
         if (q.alreadyAnswered && q.result) {
           // Reconnect only: already submitted before refreshing — go straight to
           // the post-submit screen, no flash of live tiles first.
@@ -370,9 +437,17 @@ export default function PlayGame() {
     // immediately on join/reconnect (see socket/index.ts's student:join),
     // which is how allowReactions is known correctly from the very start of
     // the joining screen, before any toggle has actually changed.
-    socket.on("settings:update", (s: { allowNameEdit: boolean; allowReactions?: boolean }) => {
+    socket.on("settings:update", (s: { allowNameEdit: boolean; allowReactions?: boolean; tabSwitchLimit?: number }) => {
       setAllowNameEditAtEnd(s.allowNameEdit);
       if (typeof s.allowReactions === "boolean") setAllowReactions(s.allowReactions);
+      if (typeof s.tabSwitchLimit === "number") setTabSwitchLimit(s.tabSwitchLimit);
+    });
+
+    socket.on("game:countdown-start", () => setPhase("countdown"));
+
+    socket.on("tab-switch:reset", () => {
+      setTabSwitchCount(0);
+      setGameDisqualified(false);
     });
 
     // Any student's reaction — shown on THIS student's own screen too, not
@@ -421,6 +496,8 @@ export default function PlayGame() {
       // socket.off("game:ended");
       socket.off("game:reveal");
       socket.off("settings:update");
+      socket.off("game:countdown-start");
+      socket.off("tab-switch:reset");
       socket.off("reaction:new");
       socket.off("participant-removed");
       socket.off("feedback:open");
@@ -467,6 +544,31 @@ export default function PlayGame() {
       // ignore
     }
   }, [answerHistory, state]);
+
+  useEffect(() => {
+    if (!state) return;
+    try {
+      sessionStorage.setItem(tabSwitchStorageKey(state.participantId), String(tabSwitchCount));
+    } catch (err) {
+      // ignore
+    }
+  }, [tabSwitchCount, state]);
+
+  useEffect(() => {
+    if (!state) return;
+    try {
+      sessionStorage.setItem(gameDisqualifiedStorageKey(state.participantId), gameDisqualified ? "1" : "0");
+    } catch (err) {
+      // ignore
+    }
+  }, [gameDisqualified, state]);
+
+  useEffect(() => {
+    if (phase !== "countdown") return;
+    setCountdownNumber(5);
+    const interval = setInterval(() => setCountdownNumber((n) => Math.max(0, n - 1)), 1000);
+    return () => clearInterval(interval);
+  }, [phase]);
 
   // Current streak: trailing consecutive correct answers, most recent first.
   // Best streak: the longest such run anywhere in this game so far.
@@ -523,6 +625,92 @@ export default function PlayGame() {
     setActiveGameIndex((i) => (i + delta + waitingGameOrder.length) % waitingGameOrder.length);
   };
 
+  // ---------- Tab-switch detection (all platforms) ----------
+  // Page Visibility API, not window.blur — blur can fire for things that
+  // aren't a deliberate tab-switch (some permission prompts/OS overlays),
+  // while an ordinary notification banner does NOT change visibilityState on
+  // any major browser/OS, so keying off visibility alone already satisfies
+  // the "don't penalize notifications" requirement with no extra filtering.
+  // A 500ms "stayed hidden" debounce absorbs quick flickers. Active across
+  // every real gameplay phase, not just "question" — a switch during
+  // intro/leaderboard still counts.
+  useEffect(() => {
+    const isGameplayPhase = phase === "intro" || phase === "question" || phase === "answered" || phase === "leaderboard";
+    if (!isGameplayPhase || gameDisqualified) return;
+
+    let hiddenTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleVisibility = () => {
+      if (document.hidden) {
+        hiddenTimer = setTimeout(() => {
+          setShowTabSwitchWarning(true);
+          if (warningTimerRef.current) clearTimeout(warningTimerRef.current);
+          warningTimerRef.current = setTimeout(() => setShowTabSwitchWarning(false), 3000);
+          setTabSwitchCount((c) => {
+            const next = c + 1;
+            if (next >= tabSwitchLimit) setGameDisqualified(true);
+            return next;
+          });
+        }, 500);
+      } else if (hiddenTimer) {
+        clearTimeout(hiddenTimer);
+        hiddenTimer = null;
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibility);
+      if (hiddenTimer) clearTimeout(hiddenTimer);
+    };
+  }, [phase, gameDisqualified, tabSwitchLimit]);
+
+  // Shown once — during "countdown" (before intro). A reconnect that lands
+  // directly on "question" without ever seeing a countdown still gets it once.
+  useEffect(() => {
+    if (phase !== "countdown" && phase !== "question") return;
+    if (!SUPPORTS_FULLSCREEN || !isDesktopViewport) return;
+    if (hasShownFullscreenPromptRef.current) return;
+    hasShownFullscreenPromptRef.current = true;
+    if (!document.fullscreenElement) setShowFullscreenPrompt(true);
+  }, [phase, isDesktopViewport]);
+
+  // Esc-key exits are unavoidable at the browser level and are caught here
+  // like any other exit — this is the one listener that actually enforces
+  // the rule. Only disqualifies the CURRENT question (phase === "question");
+  // an already-submitted answer ("answered") or the leaderboard is untouched.
+  useEffect(() => {
+    if (!SUPPORTS_FULLSCREEN) return;
+    const handleFsChange = () => {
+      const now = !!document.fullscreenElement;
+      setIsFullscreen(now);
+      if (wasFullscreenRef.current && !now) {
+        if (phase === "question") setQuestionDisqualifyReason("fullscreen");
+        setShowFullscreenPrompt(true); // offers recovery for future questions
+      }
+      wasFullscreenRef.current = now;
+    };
+    document.addEventListener("fullscreenchange", handleFsChange);
+    return () => document.removeEventListener("fullscreenchange", handleFsChange);
+  }, [phase]);
+
+  // ---------- Split-screen (desktop) ----------
+  // Treated as equivalent to a full-screen exit, not a separate counter —
+  // only checked while the browser still reports being in full-screen, since
+  // a genuine exit is already caught by the listener above.
+  useEffect(() => {
+    if (!SUPPORTS_FULLSCREEN || !isDesktopViewport) return;
+    const handleResize = () => {
+      if (!document.fullscreenElement) return;
+      const widthRatio = window.innerWidth / window.screen.width;
+      const heightRatio = window.innerHeight / window.screen.height;
+      if (widthRatio < 0.8 || heightRatio < 0.8) {
+        if (phase === "question") setQuestionDisqualifyReason("fullscreen");
+        setShowFullscreenPrompt(true);
+      }
+    };
+    window.addEventListener("resize", handleResize);
+    return () => window.removeEventListener("resize", handleResize);
+  }, [isDesktopViewport, phase]);
+
   useEffect(() => {
     if (!showReactions) return;
     const handleClickOutside = (e: MouseEvent) => {
@@ -544,6 +732,55 @@ export default function PlayGame() {
   const handleZoomButtonClick = () => {
     setZoomScale((prev) => (prev >= ZOOM_TOGGLE_THRESHOLD ? DESKTOP_DEFAULT_ZOOM : ZOOM_IN_TARGET));
   };
+
+  // Full-screen can only ever be requested from a direct, synchronous user
+  // gesture (a click) — this is a hard browser security restriction, which
+  // is exactly why this has to be a button the student taps, not something
+  // triggered remotely when the host clicks Start.
+  const handleEnterFullscreen = async () => {
+    if (!SUPPORTS_FULLSCREEN) return;
+    try {
+      await document.documentElement.requestFullscreen();
+      setShowFullscreenPrompt(false);
+    } catch (err) {
+      // leave the prompt open so they can retry
+    }
+  };
+
+  useEffect(() => {
+    if (!showFullscreenPrompt) return;
+    const handleEnterKey = (e: KeyboardEvent) => {
+      if (e.key === "Enter") handleEnterFullscreen();
+    };
+    window.addEventListener("keydown", handleEnterKey);
+    return () => window.removeEventListener("keydown", handleEnterKey);
+  }, [showFullscreenPrompt]);
+
+  // Copy/paste + shortcut blocking — question/answered phases only, all
+  // platforms. Silent block only, no penalty tied to this.
+  useEffect(() => {
+    if (phase !== "question" && phase !== "answered") return;
+    const blockContextMenu = (e: MouseEvent) => e.preventDefault();
+    const blockClipboard = (e: ClipboardEvent) => e.preventDefault();
+    const blockShortcuts = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && ["c", "v", "x", "a", "p", "s", "u"].includes(e.key.toLowerCase())) {
+        e.preventDefault();
+      }
+    };
+    document.addEventListener("contextmenu", blockContextMenu);
+    document.addEventListener("copy", blockClipboard);
+    document.addEventListener("cut", blockClipboard);
+    document.addEventListener("paste", blockClipboard);
+    document.addEventListener("keydown", blockShortcuts);
+    return () => {
+      document.removeEventListener("contextmenu", blockContextMenu);
+      document.removeEventListener("copy", blockClipboard);
+      document.removeEventListener("cut", blockClipboard);
+      document.removeEventListener("paste", blockClipboard);
+      document.removeEventListener("keydown", blockShortcuts);
+    };
+  }, [phase]);
 
   if (!state) {
     return (
@@ -593,6 +830,7 @@ export default function PlayGame() {
 
   const handleAnswer = (optionId: string) => {
     if (!question || phase !== "question") return;
+    if (gameDisqualified || questionDisqualifyReason) return; // tiles are already disabled/hidden for these, this is the server-call guard
     socket.emit("student:submit-answer", {
       sessionId,
       participantId: state.participantId,
@@ -746,7 +984,7 @@ export default function PlayGame() {
   );
 
   return (
-    <div className="relative min-h-screen bg-brand-bg text-brand-text p-6 flex flex-col items-center justify-center">
+    <div className="relative min-h-dvh bg-brand-bg text-brand-text p-6 flex flex-col items-center justify-center overflow-x-hidden">
       <SessionBrand />
       <Suspense fallback={null}>
         <ThemeToggleButton position="top-right" />
@@ -775,6 +1013,44 @@ export default function PlayGame() {
           </div>
         ))}
       </div>
+
+      {gameDisqualified && phase !== "ended" && phase !== "removed" && (
+        <div className="fixed top-20 md:top-32 left-1/2 -translate-x-1/2 z-40 bg-red-600 text-white font-bold px-4 py-2 rounded-lg shadow-lg text-sm sm:text-base text-center w-[70vw] max-w-md">
+          You've been disqualified from answering further questions (too many tab switches).
+        </div>
+      )}
+
+      {!gameDisqualified && showTabSwitchWarning && (
+        <div className="fixed top-16 md:top-32 left-1/2 -translate-x-1/2 z-40 bg-red-600 text-white font-bold px-4 py-2 rounded-lg shadow-lg text-sm sm:text-base text-center w-[70vw] max-w-md">
+          Tab Switch Detected
+        </div>
+      )}
+
+      {(phase === "countdown" || phase === "intro" || phase === "question") && showFullscreenPrompt && SUPPORTS_FULLSCREEN && isDesktopViewport && (
+        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6">
+          <div className="chrome-surface border border-brand-text/10 rounded-2xl p-6 max-w-sm w-full text-center">
+            <p className="text-xl font-bold text-brand-accent mb-2">Enter Full-Screen Mode</p>
+            <p className="text-brand-text/70 text-sm mb-5">
+              For this quiz, please switch to full-screen. Leaving full-screen, resizing the window, or switching
+              tabs during a question will mark that question as unanswered.
+            </p>
+            <button
+              onClick={handleEnterFullscreen}
+              className="w-full bg-brand-accent hover:bg-brand-accent-hover text-black font-bold py-3 rounded-lg"
+            >
+              Enter Full-Screen
+            </button>
+          </div>
+        </div>
+      )}
+
+      {phase === "countdown" && (
+        <div className="text-center">
+          <span className="text-8xl font-extrabold text-brand-accent">
+            {countdownNumber > 0 ? countdownNumber : "Let's Start!"}
+          </span>
+        </div>
+      )}
 
       {phase === "loading" && <p className="text-brand-text/60">Loading...</p>}
 
@@ -888,6 +1164,12 @@ export default function PlayGame() {
               <span className="font-extrabold text-brand-accent">{timeLeft}s</span>
             </div>
 
+            {!gameDisqualified && (
+              <p className="text-center text-brand-text/40 text-xs mb-2">
+                Tab switches remaining: {Math.max(0, tabSwitchLimit - tabSwitchCount)}
+              </p>
+            )}
+
             {/* Only on the question (tile) phase — never on "answered", per the fix below */}
             {phase === "question" && question.showAnswers && (
               <div className="flex justify-center mb-4">
@@ -915,8 +1197,22 @@ export default function PlayGame() {
 
                 {waitingGamesCarousel}
               </div>
+            ) : gameDisqualified ? (
+              <div className="text-center bg-red-600/10 border border-red-600/30 rounded-xl p-6">
+                <p className="text-red-400 font-bold text-lg mb-1">Disqualified</p>
+                <p className="text-brand-text/70 text-sm">
+                  You switched away from this tab too many times, so you can no longer answer questions for the rest of this game.
+                </p>
+              </div>
+            ) : questionDisqualifyReason === "fullscreen" ? (
+              <div className="text-center bg-red-600/10 border border-red-600/30 rounded-xl p-6">
+                <p className="text-red-400 font-bold text-lg mb-1">This question can no longer be answered</p>
+                <p className="text-brand-text/70 text-sm">
+                  You left full-screen mode (or resized the window) during this question.
+                </p>
+              </div>
             ) : (
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-2 gap-4 select-none">
                 {question.options.map((option, i) => (
                   <button
                     key={option.id}
@@ -1043,7 +1339,11 @@ export default function PlayGame() {
                 onClick={() => {
                   try {
                     sessionStorage.removeItem(ROOM_KEY);
-                    if (state) sessionStorage.removeItem(streakStorageKey(state.participantId));
+                    if (state) {
+                      sessionStorage.removeItem(streakStorageKey(state.participantId));
+                      sessionStorage.removeItem(tabSwitchStorageKey(state.participantId));
+                      sessionStorage.removeItem(gameDisqualifiedStorageKey(state.participantId));
+                    }
                   } catch (err) {
                     // ignore
                   }
@@ -1135,7 +1435,11 @@ export default function PlayGame() {
                 onClick={() => {
                   try {
                     sessionStorage.removeItem(ROOM_KEY);
-                    if (state) sessionStorage.removeItem(streakStorageKey(state.participantId));
+                    if (state) {
+                      sessionStorage.removeItem(streakStorageKey(state.participantId));
+                      sessionStorage.removeItem(tabSwitchStorageKey(state.participantId));
+                      sessionStorage.removeItem(gameDisqualifiedStorageKey(state.participantId));
+                    }
                   } catch (err) {
                     // ignore
                   }

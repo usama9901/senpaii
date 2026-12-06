@@ -9,15 +9,22 @@ export interface SettingsToggle {
   onChange: (checked: boolean) => void;
 }
 
+export interface SettingsSelect {
+  key: string;
+  label: string;
+  value: number;
+  options: number[];
+  onChange: (value: number) => void;
+}
+
 interface Props {
   toggles?: SettingsToggle[];
-  disabled?: boolean; // icon shown but not clickable (e.g. Feedback, no settings yet)
-  emptyMessage?: string; // shown when toggles is empty/undefined (not disabled)
-  fixed?: boolean; // true = fixed top-right corner (Game PIN); false = inline (QOD/Feedback)
-  // A single destructive action button (e.g. "End Session Now"), always
-  // rendered LAST — after every toggle, including the built-in Light Mode
-  // one — regardless of how many toggles the caller passes in or adds later.
+  selects?: SettingsSelect[];
+  disabled?: boolean;
+  emptyMessage?: string;
+  fixed?: boolean;
   actionButton?: { label: string; onClick: () => void };
+  resetButton?: { label: string; onClick: () => void };
 }
 
 const MENU_WIDTH = 280;
@@ -25,10 +32,12 @@ const GAP = 6;
 
 export default function SettingsMenu({
   toggles,
+  selects,
   disabled = false,
   emptyMessage = "No settings yet",
   fixed = false,
   actionButton,
+  resetButton,
 }: Props) {
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState({ top: 0, left: 0 });
@@ -54,7 +63,8 @@ export default function SettingsMenu({
     if (!rect) return;
 
     const rows = allToggles.length;
-    const menuHeight = rows * 56 + 40;
+    const extraRows = (selects?.length ?? 0) + (resetButton ? 1 : 0) + (actionButton ? 1 : 0);
+    const menuHeight = (rows + extraRows) * 56 + 40;
     const fitsBelow = rect.bottom + GAP + menuHeight <= window.innerHeight;
     const top = fitsBelow ? rect.bottom + GAP : Math.max(8, rect.top - GAP - menuHeight);
     const left = Math.max(8, Math.min(rect.right - MENU_WIDTH, window.innerWidth - MENU_WIDTH - 8));
@@ -131,6 +141,35 @@ export default function SettingsMenu({
                 </label>
               ))}
             </div>
+
+            {selects && selects.length > 0 && (
+              <div className="mt-2 pt-2 border-t border-brand-text/10 space-y-2">
+                {selects.map((s) => (
+                  <div key={s.key} className="flex items-center justify-between gap-3 px-2">
+                    <span className="text-sm text-brand-text">{s.label}</span>
+                    <select
+                      value={s.value}
+                      onChange={(e) => s.onChange(Number(e.target.value))}
+                      className="bg-slate-900 border border-brand-text/10 rounded-lg px-2 py-1 text-sm text-brand-text outline-none focus:ring-2 focus:ring-brand-accent"
+                    >
+                      {s.options.map((o) => (
+                        <option key={o} value={o}>
+                          {o}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ))}
+                {resetButton && (
+                  <button
+                    onClick={resetButton.onClick}
+                    className="w-full bg-slate-900 hover:bg-slate-700 border border-brand-text/10 text-brand-text text-sm py-2 rounded-lg transition-colors"
+                  >
+                    {resetButton.label}
+                  </button>
+                )}
+              </div>
+            )}
 
             {actionButton && (
               <div className="mt-2 pt-2 border-t border-brand-text/10">
